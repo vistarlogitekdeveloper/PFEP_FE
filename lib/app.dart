@@ -24,6 +24,7 @@ import 'ui/login_screen.dart';
 import 'ui/records/record_detail_screen.dart';
 import 'ui/records/records_screen.dart';
 import 'ui/reviewer/review_queue_screen.dart';
+import 'ui/session_check.dart';
 import 'ui/shell.dart';
 
 /// Home route per role (BRD 4.11): a collector lands on their work list, a
@@ -134,7 +135,9 @@ class _PfepAppState extends ConsumerState<PfepApp> {
       // forces every screen to rebuild against the palette now in effect.
       builder: (context, child) => KeyedSubtree(
         key: ValueKey(light),
-        child: _IdleTimeout(child: child ?? const SizedBox.shrink()),
+        // The idle clock starts when the app opens, not while it waits for the
+        // server: a phone put away meanwhile would be signed out on arrival.
+        child: SessionCheck(child: _IdleTimeout(child: child ?? const SizedBox.shrink())),
       ),
     );
   }
@@ -148,7 +151,9 @@ GoRouter _withScreenViews(GoRouter router) {
   // location changes a redirect makes (sign-in landing on the role's home).
   void report() {
     try {
-      Telemetry.screen(router.routerDelegate.currentConfiguration.uri.toString());
+      final config = router.routerDelegate.currentConfiguration;
+      if (config.isEmpty) return; // no screen yet (SessionCheck)
+      Telemetry.screen(config.uri.toString());
     } catch (_) {
       // No configuration yet; the next change reports.
     }

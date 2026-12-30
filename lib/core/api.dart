@@ -90,22 +90,29 @@ bool _looksUnconfigured(String apiRoot) {
 /// Thrown for any non-2xx response, carrying the message the API produced so
 /// the UI can show the real reason rather than "something went wrong".
 class ApiException implements Exception {
-  ApiException(this.message, {this.statusCode, this.details});
+  ApiException(this.message, {this.statusCode, this.details, this.foreign = false});
 
   final String message;
   final int? statusCode;
   final dynamic details;
 
+  /// Not the API's own JSON: a proxy or a Wi-Fi network answered in its place.
+  final bool foreign;
+
   bool get isOffline => statusCode == null;
   bool get isConflict => statusCode == 409;
   bool get isIncomplete => statusCode == 422;
+
+  /// The server refused the session. No answer, a 5xx or a [foreign] page says
+  /// nothing about it.
+  bool get refusesSession => (statusCode == 401 || statusCode == 403) && !foreign;
 
   @override
   String toString() => message;
 }
 
 class ApiClient {
-  ApiClient({String? baseUrl})
+  ApiClient({String? baseUrl, @visibleForTesting HttpClientAdapter? adapter})
       : baseUrl = baseUrl == null ? resolveApiRoot() : normalizeApiRoot(baseUrl) {
     _dio = Dio(BaseOptions(
       // `baseUrl` is already the API root - nothing is appended. The backend
@@ -117,6 +124,7 @@ class ApiClient {
       sendTimeout: const Duration(seconds: 60),
       validateStatus: (s) => s != null && s < 500,
     ));
+    if (adapter != null) _dio.httpClientAdapter = adapter;
 
     _dio.interceptors.add(InterceptorsWrapper(
       onRequest: (options, handler) {
@@ -195,7 +203,8 @@ class ApiClient {
       if (res.statusCode! >= 400) {
         final data = res.data;
         final msg = data is Map && data['error'] != null ? '${data['error']}' : 'Request failed (${res.statusCode})';
-        throw ApiException(msg, statusCode: res.statusCode, details: data is Map ? data['details'] : null);
+        throw ApiException(msg,
+            statusCode: res.statusCode, details: data is Map ? data['details'] : null, foreign: data is! Map);
       }
       return res.data;
     } on DioException catch (e) {
