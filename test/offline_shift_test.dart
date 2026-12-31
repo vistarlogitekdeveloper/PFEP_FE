@@ -8,6 +8,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:pfep_frontend/app.dart';
 import 'package:pfep_frontend/core/api.dart';
 import 'package:pfep_frontend/core/offline_queue.dart';
 import 'package:pfep_frontend/data/providers.dart';
@@ -239,4 +240,22 @@ void main() {
     expect(find.text('the app'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
+
+  for (final (host, ribbon) in [
+    ('https://api.vistarlogitek.com', findsNothing),
+    ('https://uat-api.vistarlogitek.com', findsOneWidget),
+  ]) {
+    testWidgets('TEST ribbon at $host: ${ribbon == findsNothing ? 'no' : 'yes'}', (tester) async {
+      await tester.pumpWidget(ProviderScope(
+        overrides: [
+          apiClientProvider.overrideWithValue(ApiClient(baseUrl: '$host/api/v1/pfep', adapter: server)),
+        ],
+        child: const PfepApp(),
+      ));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.byWidgetPredicate((w) => w is Banner && w.message == 'TEST'), ribbon);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(seconds: 6));
+    });
+  }
 }
