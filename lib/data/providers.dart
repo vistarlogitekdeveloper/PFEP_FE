@@ -71,6 +71,9 @@ final repositoryProvider = Provider<PfepRepository>((ref) => PfepRepository(ref.
 
 /* ------------------------------------------------------------------ session */
 
+/// How far the check of a session kept on this device has come.
+enum KeptSession { checking, unreachable }
+
 class SessionState {
   const SessionState({
     this.user,
@@ -78,6 +81,7 @@ class SessionState {
     this.activeCustomerId,
     this.loading = true,
     this.error,
+    this.kept,
   });
 
   final AppUser? user;
@@ -85,6 +89,10 @@ class SessionState {
   final String? activeCustomerId;
   final bool loading;
   final String? error;
+
+  /// Set from the start of the app until the server has said whether it still
+  /// honours the kept session, or it was given up. Never set again after that.
+  final KeptSession? kept;
 
   bool get signedIn => user != null;
 
@@ -121,26 +129,39 @@ class SessionNotifier extends Notifier<SessionState> {
   PfepRepository get _repo => ref.read(repositoryProvider);
   ApiClient get _api => ref.read(apiClientProvider);
 
+  Timer? _checkAgain;
+  bool _checking = false;
+
   @override
   SessionState build() {
+    ref.onDispose(() => _checkAgain?.cancel());
     unawaited(restore());
-    return const SessionState();
+    return const SessionState(kept: KeptSession.checking);
   }
 
   /// Re-uses a saved token so the field team is not asked to sign in every
   /// time the app is reopened at a vendor site.
+  ///
+  /// Only a refusal by the server ends that session. No answer says nothing
+  /// about it, and signing in again would need the signal that is missing: it
+  /// is kept, and asked about again every ten seconds.
   Future<void> restore() async {
-    final prefs = await SharedPreferences.getInstance();
-    final token = prefs.getString(_tokenKey);
-    final customerId = prefs.getString(_customerKey);
-
-    if (token == null) {
-      state = state.copyWith(loading: false);
-      return;
-    }
-    _api.setToken(token);
+    if (_checking) return;
+    _checking = true;
+    _checkAgain?.cancel();
     try {
-      final me = await _repo.me();
+      final prefs = await SharedPreferences.getInstance();
+      if (state.kept == null) return;
+      final token = prefs.getString(_tokenKey);
+      final customerId = prefs.getString(_customerKey);
+      if (token == null) {
+        state = const SessionState(loading: false);
+        return;
+      }
+      _api.setToken(token);
+      final me = await _repo.me().timeout(const Duration(seconds: 30));
+      // Given up for someone else's sign-in while it was asked.
+      if (state.kept == null) return;
       // Load this user's own offline queue (keyed per user, so a shared device
       // never flushes another user's work).
       await OfflineQueue.instance.useUser(me.user.id);
@@ -154,14 +175,23 @@ class SessionNotifier extends Notifier<SessionState> {
         loading: false,
       );
     } catch (e) {
-      // An expired token or an unreachable server must not trap the user on a
-      // spinner; drop the token and show the sign-in screen.
-      // The analytics identity of that session goes too (not awaited).
-      Telemetry.signedOut();
-      _api.setToken(null);
-      await prefs.remove(_tokenKey);
-      state = state.copyWith(loading: false, clearUser: true);
+      if (state.kept == null) return;
+      if (e is ApiException && e.refusesSession) {
+        await signOut();
+      } else {
+        state = const SessionState(kept: KeptSession.unreachable);
+        _checkAgain = Timer(const Duration(seconds: 10), restore);
+      }
+    } finally {
+      _checking = false;
     }
+  }
+
+  /// "Try again", while the server cannot be reached.
+  void retryRestore() {
+    if (state.kept == null) return;
+    state = const SessionState(kept: KeptSession.checking);
+    unawaited(restore());
   }
 
   Future<void> signIn(String username, String password) async {
