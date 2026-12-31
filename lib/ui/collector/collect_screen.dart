@@ -66,7 +66,7 @@ class _CollectScreenState extends ConsumerState<CollectScreen> {
       final rec = await ref.read(repositoryProvider).record(_recordId!);
       if (!mounted) return;
       setState(() {
-        _record = rec;
+        _show(rec);
         _loading = false;
       });
     } on ApiException catch (e) {
@@ -77,6 +77,9 @@ class _CollectScreenState extends ConsumerState<CollectScreen> {
       });
     }
   }
+
+  /// Shows [rec] without taking back what was typed since it was asked for.
+  void _show(PfepRecord rec) => _record = rec..data.addAll(_dirty);
 
   void _onField(String key, dynamic value) {
     _dirty[key] = value;
@@ -100,9 +103,10 @@ class _CollectScreenState extends ConsumerState<CollectScreen> {
             version: _record!.version,
             label: '${_record!.partNo} - ${payload.length} field(s)',
           );
+      final rec = updated ?? await ref.read(repositoryProvider).keptRecord(_record!.id);
       if (!mounted) return false;
       setState(() {
-        if (updated != null) _record = updated;
+        if (rec != null) _show(rec);
         _saving = false;
       });
       if (updated == null && !silent) {
@@ -324,7 +328,7 @@ class _CollectScreenState extends ConsumerState<CollectScreen> {
         const SizedBox(height: 16),
         Panel(
           title: photoType.label,
-          trailing: rec.photos[photoType.key] == null
+          trailing: rec.missingPhotos.contains(photoType.key)
               ? Pill('Required', color: Brand.bad)
               : Pill('Captured', color: Brand.ok, icon: Icons.check),
           child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
@@ -385,7 +389,7 @@ class _CollectScreenState extends ConsumerState<CollectScreen> {
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       Panel(
         title: 'Photo check',
-        trailing: Pill('${rec.photoCount} of ${rec.photoTotal}',
+        trailing: Pill('${rec.photoTotal - rec.missingPhotos.length} of ${rec.photoTotal}',
             color: rec.missingPhotos.isEmpty ? Brand.ok : Brand.bad),
         child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           Text(
