@@ -129,9 +129,11 @@ class _SyncScreenState extends ConsumerState<SyncScreen> {
                               '${op.sizeBytes > 0 ? '  -  ${(op.sizeBytes / 1024).round()} KB' : ''}',
                               style: TextStyle(color: Brand.txt3, fontSize: 10.8),
                             ),
+                            if (op.error != null)
+                              Text(op.error!, style: TextStyle(color: Brand.bad, fontSize: 11)),
                           ]),
                         ),
-                        Pill('Queued', color: Brand.warn),
+                        op.error == null ? Pill('Queued', color: Brand.warn) : Pill('Not sent', color: Brand.bad),
                       ]),
                     ),
                 ]),

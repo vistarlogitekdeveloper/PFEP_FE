@@ -168,7 +168,7 @@ class PfepRepository {
       return PfepRecord.fromJson(Map<String, dynamic>.from(j));
     } on ApiException catch (e) {
       if (e.isOffline && allowQueue) {
-        await queue.add(QueuedOp(
+        await _keep(QueuedOp(
           opId: _opId(),
           type: 'data',
           recordId: recordId,
@@ -189,7 +189,7 @@ class PfepRepository {
       return PfepRecord.fromJson(Map<String, dynamic>.from(j));
     } on ApiException catch (e) {
       if (e.isOffline) {
-        await queue.add(QueuedOp(
+        await _keep(QueuedOp(
           opId: _opId(),
           type: 'submit',
           recordId: recordId,
@@ -241,7 +241,7 @@ class PfepRepository {
       return record(recordId);
     } on ApiException catch (e) {
       if (e.isOffline) {
-        await queue.add(QueuedOp(
+        await _keep(QueuedOp(
           opId: _opId(),
           type: 'photo',
           recordId: recordId,
@@ -363,29 +363,62 @@ class PfepRepository {
     }
   }
 
-  /// Replays the offline queue. Ops the server accepts (or already knows) are
-  /// dropped locally; an op held back as incomplete stays queued so the
-  /// collector can finish it.
-  Future<SyncResult> flushQueue({String? device}) async {
+  Future<void> _keep(QueuedOp op) async {
+    try {
+      await queue.add(op);
+    } on QueueFull {
+      throw ApiException(
+        'This device has no room for more work without a connection. Sync what is waiting first.',
+        statusCode: 507,
+      );
+    }
+  }
+
+  Future<SyncResult>? _flushing;
+
+  /// Replays the offline queue, a few ops at a time: what went up is off the
+  /// queue even if the signal goes before the end. Ops the server accepts (or
+  /// already knows) are dropped locally; an op held back as incomplete, or
+  /// refused, stays queued so the collector can finish it. One flush at a time:
+  /// a call during one gets its result.
+  Future<SyncResult> flushQueue({String? device}) =>
+      _flushing ??= _flush(device).whenComplete(() => _flushing = null);
+
+  Future<SyncResult> _flush(String? device) async {
     await queue.load();
-    if (queue.isEmpty) return const SyncResult(applied: 0, duplicates: 0, failed: 0, held: 0);
+    final user = queue.userId;
+    final sent = <String>{};
+    var applied = 0, duplicates = 0, failed = 0, held = 0;
+    while (true) {
+      final batch = queue.next(sent);
+      if (batch.isEmpty) break;
+      sent.addAll(batch.map((o) => o.opId));
 
-    final ops = queue.ops.map((o) => o.toWire()).toList();
-    final j = await api.post('/sync/batch', body: {'ops': ops, 'device': device}) as Map<String, dynamic>;
+      final j = await api.post('/sync/batch', body: {
+        'ops': [for (final op in batch) op.toWire()],
+        'device': device,
+      }) as Map<String, dynamic>;
+      // Someone else signed in meanwhile: the rest is not theirs to send.
+      if (queue.userId != user) break;
 
-    final results = (j['results'] as List).cast<Map<String, dynamic>>();
-    final settled = results
-        .where((r) => r['ok'] == true && r['held'] != true)
-        .map((r) => '${r['opId']}')
-        .toList();
-    await queue.removeIds(settled);
-
-    return SyncResult(
-      applied: j['applied'] as int? ?? 0,
-      duplicates: j['duplicates'] as int? ?? 0,
-      failed: j['failed'] as int? ?? 0,
-      held: results.where((r) => r['held'] == true).length,
-    );
+      final results = (j['results'] as List).cast<Map<String, dynamic>>();
+      await queue.removeIds([
+        for (final r in results)
+          if (r['ok'] == true && r['held'] != true) '${r['opId']}',
+      ]);
+      await queue.setErrors({
+        for (final r in results)
+          if (r['held'] == true)
+            '${r['opId']}': 'Waits until the record is complete'
+          else if (r['ok'] != true)
+            '${r['opId']}': '${r['error'] ?? 'Refused by the server'}',
+      });
+      applied += j['applied'] as int? ?? 0;
+      duplicates += j['duplicates'] as int? ?? 0;
+      failed += j['failed'] as int? ?? 0;
+      held += results.where((r) => r['held'] == true).length;
+    }
+    return SyncResult(applied: applied, duplicates: duplicates, failed: failed, held: held);
   }
 
   /// Pulls everything the phone needs to work a whole shift with no signal.
