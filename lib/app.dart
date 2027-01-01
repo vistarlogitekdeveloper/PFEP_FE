@@ -137,7 +137,9 @@ class _PfepAppState extends ConsumerState<PfepApp> {
         key: ValueKey(light),
         // The idle clock starts when the app opens, not while it waits for the
         // server: a phone put away meanwhile would be signed out on arrival.
-        child: SessionCheck(child: _IdleTimeout(child: child ?? const SizedBox.shrink())),
+        child: _TestRibbon(
+          child: SessionCheck(child: _IdleTimeout(child: child ?? const SizedBox.shrink())),
+        ),
       ),
     );
   }
@@ -166,6 +168,21 @@ GoRouter _withScreenViews(GoRouter router) {
 }
 
 /// Bridges the Riverpod session into GoRouter's refresh mechanism.
+/// A build that was not told its server talks to UAT or to this computer, and
+/// nothing on screen said so: what was entered there looked real.
+class _TestRibbon extends ConsumerWidget {
+  const _TestRibbon({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final host = Uri.tryParse(ref.watch(apiClientProvider).baseUrl)?.host;
+    if (host == 'api.vistarlogitek.com') return child;
+    return Banner(message: 'TEST', location: BannerLocation.bottomEnd, child: child);
+  }
+}
+
 class _Bumper extends ChangeNotifier {
   void bump() => notifyListeners();
 }
@@ -173,7 +190,8 @@ class _Bumper extends ChangeNotifier {
 /// Signs a session out after a stretch with no pointer activity. The token
 /// itself lasts a full 12h shift, so reopening the app at a vendor site keeps
 /// the field team signed in; this is the separate guard for a screen left open
-/// and unattended, typically on a shared desktop (#22D).
+/// and unattended, typically on a shared desktop (#22D). Not while there is no
+/// connection: signing in again would need the one that is missing.
 class _IdleTimeout extends ConsumerStatefulWidget {
   const _IdleTimeout({required this.child});
 
@@ -194,7 +212,9 @@ class _IdleTimeoutState extends ConsumerState<_IdleTimeout> {
     // A cheap minute-granularity check rather than re-arming a timer on every
     // pointer event; the handler below only stamps a timestamp.
     _ticker = Timer.periodic(const Duration(minutes: 1), (_) {
-      if (ref.read(sessionProvider).signedIn && DateTime.now().difference(_last) >= _idle) {
+      if (ref.read(sessionProvider).signedIn &&
+          ref.read(connectivityProvider) &&
+          DateTime.now().difference(_last) >= _idle) {
         ref.read(sessionProvider.notifier).signOut();
       }
     });

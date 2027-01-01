@@ -1,9 +1,12 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../../core/api.dart';
+import '../../core/offline_queue.dart';
 import '../../core/webcam.dart';
 import '../../core/theme.dart';
 import '../../data/providers.dart';
@@ -76,6 +79,22 @@ class _PhotoTileState extends ConsumerState<PhotoTile> {
 
   RecordPhoto? get _photo => widget.record.photos[widget.photoType];
 
+  String? _waitingId;
+  Uint8List? _waitingBytes;
+
+  /// The photo that waits on this device for a connection, if any.
+  Uint8List? _waiting() {
+    final op = OfflineQueue.instance
+        .forRecord(widget.record.id)
+        .where((o) => o.type == 'photo' && o.photoType == widget.photoType)
+        .firstOrNull;
+    if (op?.opId != _waitingId) {
+      _waitingId = op?.opId;
+      _waitingBytes = op?.base64 == null ? null : base64Decode(op!.base64!);
+    }
+    return _waitingBytes;
+  }
+
   /// Native camera (mobile) or a file dialog (web upload), via image_picker.
   Future<void> _capture({ImageSource source = ImageSource.camera}) async {
     setState(() => _busy = true);
@@ -139,7 +158,9 @@ class _PhotoTileState extends ConsumerState<PhotoTile> {
 
   @override
   Widget build(BuildContext context) {
-    final photo = _photo;
+    ref.watch(queueCountProvider);
+    final waiting = _waiting();
+    final photo = waiting == null ? _photo : null;
     final api = ref.watch(apiClientProvider);
     final height = widget.compact ? 104.0 : 128.0;
 
@@ -161,13 +182,19 @@ class _PhotoTileState extends ConsumerState<PhotoTile> {
             color: Brand.surface2,
             borderRadius: BorderRadius.circular(12),
             border: Border.all(
-              color: photo != null ? Brand.ok.withValues(alpha: 0.5) : Brand.bad.withValues(alpha: 0.42),
+              color: waiting != null
+                  ? Brand.warn.withValues(alpha: 0.6)
+                  : photo != null
+                      ? Brand.ok.withValues(alpha: 0.5)
+                      : Brand.bad.withValues(alpha: 0.42),
               width: 1.2,
             ),
           ),
           clipBehavior: Clip.antiAlias,
           child: Stack(fit: StackFit.expand, children: [
-            if (photo != null)
+            if (waiting != null)
+              Image.memory(waiting, fit: BoxFit.cover)
+            else if (photo != null)
               Image.network(
                 api.fileUrl(photo.url),
                 fit: BoxFit.cover,
@@ -184,7 +211,7 @@ class _PhotoTileState extends ConsumerState<PhotoTile> {
                       style: TextStyle(color: Brand.txt3, fontSize: 10.5, fontWeight: FontWeight.w600)),
                 ]),
               ),
-            if (photo != null)
+            if (photo != null || waiting != null)
               Positioned(
                 left: 0,
                 right: 0,
@@ -193,13 +220,14 @@ class _PhotoTileState extends ConsumerState<PhotoTile> {
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                   color: Brand.bg.withValues(alpha: 0.82),
                   child: Row(children: [
-                    Icon(Icons.verified, size: 11, color: Brand.ok),
+                    Icon(waiting == null ? Icons.verified : Icons.cloud_upload_outlined,
+                        size: 11, color: waiting == null ? Brand.ok : Brand.warn),
                     const SizedBox(width: 5),
                     Expanded(
-                      child: Text(photo.name,
+                      child: Text(photo?.name ?? 'Waiting to upload',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: mono(size: 8.5, color: Brand.ok)),
+                          style: mono(size: 8.5, color: waiting == null ? Brand.ok : Brand.warn)),
                     ),
                   ]),
                 ),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -82,6 +83,7 @@ class SessionState {
     this.loading = true,
     this.error,
     this.kept,
+    this.confirmed = true,
   });
 
   final AppUser? user;
@@ -93,6 +95,10 @@ class SessionState {
   /// Set from the start of the app until the server has said whether it still
   /// honours the kept session, or it was given up. Never set again after that.
   final KeptSession? kept;
+
+  /// False while the app is open without signal, for the person this device
+  /// remembers: nothing is sent until the server has said who they are.
+  final bool confirmed;
 
   bool get signedIn => user != null;
 
@@ -119,6 +125,7 @@ class SessionState {
         activeCustomerId: activeCustomerId ?? this.activeCustomerId,
         loading: loading ?? this.loading,
         error: clearError ? null : (error ?? this.error),
+        confirmed: confirmed,
       );
 }
 
@@ -126,11 +133,18 @@ class SessionNotifier extends Notifier<SessionState> {
   static const _tokenKey = 'pfep.auth.token';
   static const _customerKey = 'pfep.active.customer';
 
+  /// Who was signed in, for opening the app without signal.
+  @visibleForTesting
+  static const profileKey = 'pfep.auth.profile';
+
+  /// How long the app opens for them without the server having confirmed it.
+  static const _trustFor = Duration(days: 7);
+
   PfepRepository get _repo => ref.read(repositoryProvider);
   ApiClient get _api => ref.read(apiClientProvider);
 
   Timer? _checkAgain;
-  bool _checking = false;
+  Future<void>? _checking;
 
   @override
   SessionState build() {
@@ -139,52 +153,94 @@ class SessionNotifier extends Notifier<SessionState> {
     return const SessionState(kept: KeptSession.checking);
   }
 
+  /// Whether the server still has to say something about the kept session.
+  bool get _open => state.kept != null || !state.confirmed;
+
   /// Re-uses a saved token so the field team is not asked to sign in every
   /// time the app is reopened at a vendor site.
   ///
   /// Only a refusal by the server ends that session. No answer says nothing
-  /// about it, and signing in again would need the signal that is missing: it
-  /// is kept, and asked about again every ten seconds.
-  Future<void> restore() async {
-    if (_checking) return;
-    _checking = true;
+  /// about it, and signing in again would need the signal that is missing: the
+  /// app opens for the person this device remembers, or waits when it remembers
+  /// nobody, and asks again every ten seconds.
+  Future<void> restore() => _checking ??= _restore().whenComplete(() => _checking = null);
+
+  Future<void> _restore() async {
     _checkAgain?.cancel();
+    final prefs = await SharedPreferences.getInstance();
+    if (!_open) return;
+    final token = prefs.getString(_tokenKey);
+    if (token == null) {
+      state = const SessionState(loading: false);
+      return;
+    }
+    _api.setToken(token);
+    final remembered = state.confirmed ? _remembered(prefs) : null;
     try {
-      final prefs = await SharedPreferences.getInstance();
-      if (state.kept == null) return;
-      final token = prefs.getString(_tokenKey);
-      final customerId = prefs.getString(_customerKey);
-      if (token == null) {
-        state = const SessionState(loading: false);
-        return;
-      }
-      _api.setToken(token);
-      final me = await _repo.me().timeout(const Duration(seconds: 30));
+      final j = await _repo.me().timeout(Duration(seconds: remembered == null ? 30 : 5));
+      final me = PfepRepository.readMe(j);
       // Given up for someone else's sign-in while it was asked.
-      if (state.kept == null) return;
-      // Load this user's own offline queue (keyed per user, so a shared device
-      // never flushes another user's work).
-      await OfflineQueue.instance.useUser(me.user.id);
-      // Usage analytics, before the state change so the screen it leads to is
-      // already theirs. Fire and forget.
-      _identify(me.user);
-      state = SessionState(
-        user: me.user,
-        customers: me.customers,
-        activeCustomerId: customerId ?? (me.customers.isEmpty ? null : me.customers.first.id),
-        loading: false,
-      );
+      if (!_open) return;
+      await _signedIn(prefs, j, me);
     } catch (e) {
-      if (state.kept == null) return;
+      if (!_open) return;
       if (e is ApiException && e.refusesSession) {
         await signOut();
-      } else {
-        state = const SessionState(kept: KeptSession.unreachable);
-        _checkAgain = Timer(const Duration(seconds: 10), restore);
+        return;
       }
-    } finally {
-      _checking = false;
+      if (remembered != null) {
+        await OfflineQueue.instance.useUser(remembered.user.id);
+        if (!_open) return;
+        state = SessionState(
+          user: remembered.user,
+          customers: remembered.customers,
+          activeCustomerId: _activeCustomer(prefs, remembered.customers),
+          loading: false,
+          confirmed: false,
+        );
+      } else if (state.confirmed) {
+        state = const SessionState(kept: KeptSession.unreachable);
+      }
+      _checkAgain = Timer(const Duration(seconds: 10), restore);
     }
+  }
+
+  ({AppUser user, List<Customer> customers})? _remembered(SharedPreferences prefs) {
+    try {
+      final j = jsonDecode(prefs.getString(profileKey) ?? 'null') as Map<String, dynamic>?;
+      if (j == null) return null;
+      final confirmed = DateTime.fromMillisecondsSinceEpoch(j['at'] as int);
+      if (DateTime.now().difference(confirmed) > _trustFor) return null;
+      return PfepRepository.readMe(j['me'] as Map<String, dynamic>);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String? _activeCustomer(SharedPreferences prefs, List<Customer> customers) {
+    final saved = prefs.getString(_customerKey);
+    if (customers.any((c) => c.id == saved)) return saved;
+    return customers.isEmpty ? null : customers.first.id;
+  }
+
+  Future<void> _signedIn(
+    SharedPreferences prefs,
+    Map<String, dynamic> j,
+    ({AppUser user, List<Customer> customers}) me,
+  ) async {
+    await prefs.setString(profileKey, jsonEncode({'at': DateTime.now().millisecondsSinceEpoch, 'me': j}));
+    // Load this user's own offline queue (keyed per user, so a shared device
+    // never flushes another user's work).
+    await OfflineQueue.instance.useUser(me.user.id);
+    // Usage analytics, before the state change so the screen it leads to is
+    // already theirs. Fire and forget.
+    _identify(me.user);
+    state = SessionState(
+      user: me.user,
+      customers: me.customers,
+      activeCustomerId: _activeCustomer(prefs, me.customers),
+      loading: false,
+    );
   }
 
   /// "Try again", while the server cannot be reached.
@@ -202,16 +258,8 @@ class SessionNotifier extends Notifier<SessionState> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_tokenKey, res.token);
 
-      final me = await _repo.me();
-      await OfflineQueue.instance.useUser(me.user.id);
-      final saved = prefs.getString(_customerKey);
-      final active = me.customers.any((c) => c.id == saved)
-          ? saved
-          : (me.customers.isEmpty ? null : me.customers.first.id);
-
-      // Before the state change, so the screen it leads to is already theirs.
-      _identify(me.user);
-      state = SessionState(user: me.user, customers: me.customers, activeCustomerId: active, loading: false);
+      final j = await _repo.me();
+      await _signedIn(prefs, j, PfepRepository.readMe(j));
     } on ApiException catch (e) {
       state = state.copyWith(loading: false, error: e.message);
     } catch (e) {
@@ -228,6 +276,8 @@ class SessionNotifier extends Notifier<SessionState> {
     Telemetry.signedOut();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_tokenKey);
+    await prefs.remove(profileKey);
+    await _repo.forgetCopies();
     _api.setToken(null);
     // Switch the offline queue off this user: their unsynced ops stay persisted
     // under their own key and come back when they sign in again on this device.
@@ -282,8 +332,13 @@ class ConnectivityNotifier extends Notifier<bool> {
 
   Future<bool> check() async {
     if (ref.read(sessionProvider).user == null) return state;
-    final ok = await ref.read(repositoryProvider).ping();
+    // Opened without signal: the server says first who this is.
+    if (!ref.read(sessionProvider).confirmed) await ref.read(sessionProvider.notifier).restore();
+    final session = ref.read(sessionProvider);
+    if (session.user == null) return state;
+    final ok = session.confirmed && await ref.read(repositoryProvider).ping();
     if (ok != state) state = ok;
+    if (ok) await _prepare(session);
     if (ok && OfflineQueue.instance.length > 0) {
       try {
         await ref.read(repositoryProvider).flushQueue();
@@ -295,7 +350,33 @@ class ConnectivityNotifier extends Notifier<bool> {
     }
     return ok;
   }
+
+  String? _prepared;
+  DateTime _preparedAt = DateTime(0);
+
+  /// Every half hour with signal, a collector's records go on the device.
+  Future<void> _prepare(SessionState session) async {
+    final customer = session.activeCustomer;
+    if (customer == null || !session.user!.isCollector) return;
+    final shift = '${session.user!.id} ${customer.id}';
+    if (shift == _prepared && DateTime.now().difference(_preparedAt) < const Duration(minutes: 30)) return;
+    try {
+      await ref.read(repositoryProvider).prepareShift(customer.id);
+      _prepared = shift;
+      _preparedAt = DateTime.now();
+      ref.invalidate(shiftProvider);
+    } catch (_) {
+      // next time; the sync screen says what is on the device
+    }
+  }
 }
+
+/// What a collector has on this device for the time without signal.
+final shiftProvider = FutureProvider.autoDispose<({int records, int at})?>((ref) async {
+  final cid = ref.watch(activeCustomerIdProvider);
+  if (cid == null) return null;
+  return ref.watch(repositoryProvider).shift(cid);
+});
 
 final connectivityProvider = NotifierProvider<ConnectivityNotifier, bool>(ConnectivityNotifier.new);
 

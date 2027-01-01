@@ -59,6 +59,17 @@ dev_dependencies:
 flutter:
   uses-material-design: true
 
+  fonts:
+    # On the web, Flutter downloads Roboto from Google before it draws anything,
+    # unless the app has a family of that name. No screen uses Roboto, so the
+    # file the app needs first stands in for it.
+    - family: Roboto
+      fonts:
+        - asset: assets/google_fonts/Manrope-Regular.ttf
+
   assets:
+    # Found by google_fonts by name, so it does not download them. Cut down to
+    # the letters the app writes.
+    - assets/google_fonts/
     # Brand mark, extracted from the approved prototype in design/prototype.html
     - assets/brand/

@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 
 import '../core/api.dart';
+import '../core/offline_copy.dart';
 import '../core/offline_queue.dart';
 import '../models/models.dart';
 
@@ -26,14 +27,13 @@ class PfepRepository {
     return (token: '${j['token']}', user: AppUser.fromJson(Map<String, dynamic>.from(j['user'])));
   }
 
-  Future<({AppUser user, List<Customer> customers, bool scoped})> me() async {
-    final j = await api.get('/auth/me') as Map<String, dynamic>;
-    return (
-      user: AppUser.fromJson(Map<String, dynamic>.from(j['user'])),
-      customers: (j['customers'] as List).map((e) => Customer.fromJson(Map<String, dynamic>.from(e))).toList(),
-      scoped: j['scoped'] == true,
-    );
-  }
+  /// The person signed in, as the server's JSON; see [readMe].
+  Future<Map<String, dynamic>> me() async => await api.get('/auth/me') as Map<String, dynamic>;
+
+  static ({AppUser user, List<Customer> customers}) readMe(Map<String, dynamic> j) => (
+        user: AppUser.fromJson(Map<String, dynamic>.from(j['user'])),
+        customers: (j['customers'] as List).map((e) => Customer.fromJson(Map<String, dynamic>.from(e))).toList(),
+      );
 
   /// Self-service password change. The backend verifies the current password and
   /// applies the length policy; a wrong current password comes back as a 403 and
@@ -118,7 +118,7 @@ class PfepRepository {
   /* ----------------------------------------------------------- field config */
 
   Future<FieldConfig> fieldConfig(String customerId) async =>
-      FieldConfig.fromJson(Map<String, dynamic>.from(await api.get('/customers/$customerId/field-config')));
+      FieldConfig.fromJson(Map<String, dynamic>.from(await _kept('/customers/$customerId/field-config')));
 
   Future<void> toggleField(String customerId, String section, String key,
           {bool? enabled, bool? required}) =>
@@ -138,16 +138,72 @@ class PfepRepository {
     String? q,
     bool mine = false,
   }) async {
-    final j = await api.get('/customers/$customerId/records', query: {
-      'status': status,
-      'q': q,
-      if (mine) 'mine': 'true',
-    }) as List;
+    final query = {'status': status, 'q': q, if (mine) 'mine': 'true'};
+    final path = '/customers/$customerId/records';
+    // A collector's own list is kept for the time without signal; a whole
+    // customer's, thousands of rows, is not.
+    final j = (mine ? await _kept(path, query: query) : await api.get(path, query: query)) as List;
     return j.map((e) => PfepRecord.fromJson(Map<String, dynamic>.from(e))).toList();
   }
 
-  Future<PfepRecord> record(String id) async =>
-      PfepRecord.fromJson(Map<String, dynamic>.from(await api.get('/records/$id')));
+  /// A record with what waits on this device already in it. Without a
+  /// connection it comes from this device.
+  Future<PfepRecord> record(String id) async {
+    try {
+      final j = Map<String, dynamic>.from(await api.get('/records/$id'));
+      await _copy?.put('record.$id', j);
+      return _withWaiting(j);
+    } on ApiException catch (e) {
+      if (!e.isOffline) rethrow;
+      final kept = await keptRecord(id);
+      if (kept != null) return kept;
+      throw ApiException('No connection, and this record is not on this device. '
+          'The records assigned to you are downloaded while there is a connection.');
+    }
+  }
+
+  /// A record from this device alone, or null.
+  Future<PfepRecord?> keptRecord(String id) async {
+    final copy = _copy;
+    if (copy == null) return null;
+    final found = <Map<String, dynamic>>[];
+    if (await copy.get('record.$id') case final Map j) found.add(Map<String, dynamic>.from(j));
+    for (final customerId in await _shifts(copy)) {
+      final shift = await copy.get('shift.$customerId');
+      if (shift is! Map) continue;
+      for (final r in shift['records'] as List) {
+        if ((r as Map)['id'] == id) found.add({...Map<String, dynamic>.from(r), 'sections': shift['sections']});
+      }
+    }
+    if (found.isEmpty) return null;
+    int version(Map<String, dynamic> j) => (j['version'] as num?)?.toInt() ?? 0;
+    return _withWaiting(found.reduce((a, b) => version(b) > version(a) ? b : a));
+  }
+
+  PfepRecord _withWaiting(Map<String, dynamic> j) =>
+      PfepRecord.fromJson(withWaiting(j, queue.forRecord('${j['id']}')));
+
+  OfflineCopy? get _copy {
+    final user = queue.userId;
+    return user == null ? null : OfflineCopy(user);
+  }
+
+  Future<List<String>> _shifts(OfflineCopy copy) async =>
+      [for (final id in (await copy.get('shifts') as List?) ?? const []) '$id'];
+
+  /// GET, and without a connection the last answer to the same question.
+  Future<dynamic> _kept(String path, {Map<String, dynamic>? query}) async {
+    final what = '$path ${query ?? ''}';
+    try {
+      final j = await api.get(path, query: query);
+      await _copy?.put(what, j);
+      return j;
+    } on ApiException catch (e) {
+      final j = e.isOffline ? await _copy?.get(what) : null;
+      if (j == null) rethrow;
+      return j;
+    }
+  }
 
   /// Saves field values. When the phone is offline the edit is queued and the
   /// caller gets `null` back, meaning "kept locally, will sync".
@@ -168,7 +224,7 @@ class PfepRepository {
       return PfepRecord.fromJson(Map<String, dynamic>.from(j));
     } on ApiException catch (e) {
       if (e.isOffline && allowQueue) {
-        await queue.add(QueuedOp(
+        await _keep(QueuedOp(
           opId: _opId(),
           type: 'data',
           recordId: recordId,
@@ -189,7 +245,7 @@ class PfepRepository {
       return PfepRecord.fromJson(Map<String, dynamic>.from(j));
     } on ApiException catch (e) {
       if (e.isOffline) {
-        await queue.add(QueuedOp(
+        await _keep(QueuedOp(
           opId: _opId(),
           type: 'submit',
           recordId: recordId,
@@ -241,7 +297,7 @@ class PfepRepository {
       return record(recordId);
     } on ApiException catch (e) {
       if (e.isOffline) {
-        await queue.add(QueuedOp(
+        await _keep(QueuedOp(
           opId: _opId(),
           type: 'photo',
           recordId: recordId,
@@ -269,7 +325,7 @@ class PfepRepository {
       Dashboard.fromJson(Map<String, dynamic>.from(await api.get('/customers/$customerId/dashboard')));
 
   Future<MyWork> myWork({String? customerId}) async =>
-      MyWork.fromJson(Map<String, dynamic>.from(await api.get('/my/work', query: {'customer': customerId})));
+      MyWork.fromJson(Map<String, dynamic>.from(await _kept('/my/work', query: {'customer': customerId})));
 
   Future<List<PfepRecord>> reviewQueue({String? customerId}) async {
     final j = await api.get('/my/review-queue', query: {'customer': customerId}) as Map<String, dynamic>;
@@ -363,35 +419,121 @@ class PfepRepository {
     }
   }
 
-  /// Replays the offline queue. Ops the server accepts (or already knows) are
-  /// dropped locally; an op held back as incomplete stays queued so the
-  /// collector can finish it.
-  Future<SyncResult> flushQueue({String? device}) async {
-    await queue.load();
-    if (queue.isEmpty) return const SyncResult(applied: 0, duplicates: 0, failed: 0, held: 0);
-
-    final ops = queue.ops.map((o) => o.toWire()).toList();
-    final j = await api.post('/sync/batch', body: {'ops': ops, 'device': device}) as Map<String, dynamic>;
-
-    final results = (j['results'] as List).cast<Map<String, dynamic>>();
-    final settled = results
-        .where((r) => r['ok'] == true && r['held'] != true)
-        .map((r) => '${r['opId']}')
-        .toList();
-    await queue.removeIds(settled);
-
-    return SyncResult(
-      applied: j['applied'] as int? ?? 0,
-      duplicates: j['duplicates'] as int? ?? 0,
-      failed: j['failed'] as int? ?? 0,
-      held: results.where((r) => r['held'] == true).length,
-    );
+  Future<void> _keep(QueuedOp op) async {
+    try {
+      await queue.add(op);
+    } on QueueFull {
+      throw ApiException(
+        'This device has no room for more work without a connection. Sync what is waiting first.',
+        statusCode: 507,
+      );
+    }
   }
 
-  /// Pulls everything the phone needs to work a whole shift with no signal.
-  Future<Map<String, dynamic>> bootstrap(String customerId) async =>
-      Map<String, dynamic>.from(await api.get('/sync/bootstrap', query: {'customer': customerId}));
+  Future<SyncResult>? _flushing;
+
+  /// Replays the offline queue, a few ops at a time: what went up is off the
+  /// queue even if the signal goes before the end. Ops the server accepts (or
+  /// already knows) are dropped locally; an op held back as incomplete, or
+  /// refused, stays queued so the collector can finish it. One flush at a time:
+  /// a call during one gets its result.
+  Future<SyncResult> flushQueue({String? device}) =>
+      _flushing ??= _flush(device).whenComplete(() => _flushing = null);
+
+  Future<SyncResult> _flush(String? device) async {
+    await queue.load();
+    final user = queue.userId;
+    final sent = <String>{};
+    var applied = 0, duplicates = 0, failed = 0, held = 0;
+    while (true) {
+      final batch = queue.next(sent);
+      if (batch.isEmpty) break;
+      sent.addAll(batch.map((o) => o.opId));
+
+      final j = await api.post('/sync/batch', body: {
+        'ops': [for (final op in batch) op.toWire()],
+        'device': device,
+      }) as Map<String, dynamic>;
+      // Someone else signed in meanwhile: the rest is not theirs to send.
+      if (queue.userId != user) break;
+
+      final results = (j['results'] as List).cast<Map<String, dynamic>>();
+      await queue.removeIds([
+        for (final r in results)
+          if (r['ok'] == true && r['held'] != true) '${r['opId']}',
+      ]);
+      await queue.setErrors({
+        for (final r in results)
+          if (r['held'] == true)
+            '${r['opId']}': 'Waits until the record is complete'
+          else if (r['ok'] != true)
+            '${r['opId']}': '${r['error'] ?? 'Refused by the server'}',
+      });
+      applied += j['applied'] as int? ?? 0;
+      duplicates += j['duplicates'] as int? ?? 0;
+      failed += j['failed'] as int? ?? 0;
+      held += results.where((r) => r['held'] == true).length;
+    }
+    return SyncResult(applied: applied, duplicates: duplicates, failed: failed, held: held);
+  }
+
+  /// Pulls everything the phone needs to work a whole shift with no signal: the
+  /// records assigned to this person and the form they are filled in with.
+  Future<void> prepareShift(String customerId) async {
+    final copy = _copy;
+    if (copy == null) return;
+    final j = Map<String, dynamic>.from(await api.get('/sync/bootstrap', query: {'customer': customerId}));
+    await _kept('/customers/$customerId/field-config');
+    // Newer than any single record kept before.
+    await copy.clear('record.');
+    await copy.put('shift.$customerId', {
+      'at': DateTime.now().millisecondsSinceEpoch,
+      'sections': j['sections'],
+      'records': j['records'],
+    });
+    await copy.put('shifts', {...await _shifts(copy), customerId}.toList());
+  }
+
+  /// How many records of [customerId] are on this device, and since when.
+  Future<({int records, int at})?> shift(String customerId) async {
+    final j = await _copy?.get('shift.$customerId');
+    if (j is! Map) return null;
+    return (records: (j['records'] as List).length, at: (j['at'] as num).toInt());
+  }
+
+  /// Forgets what is kept for the person who signs out. Their waiting work stays.
+  Future<void> forgetCopies() async => await _copy?.clear();
 
   String _opId() =>
       '${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-${identityHashCode(this).toRadixString(36)}';
+}
+
+/// [record] as it will be once what waits on this device has gone up, with the
+/// server's check whether it is complete: without it a collector could not
+/// submit a record they filled in without signal.
+Map<String, dynamic> withWaiting(Map<String, dynamic> record, List<QueuedOp> waiting) {
+  if (waiting.isEmpty && record['validation'] != null) return record;
+  final data = Map<String, dynamic>.from(record['data'] as Map? ?? const {});
+  final missingPhotos = [for (final p in record['missingPhotos'] as List? ?? const []) '$p'];
+  for (final op in waiting) {
+    op.data?.forEach((k, v) => v == null ? data.remove(k) : data[k] = v);
+    missingPhotos.remove(op.photoType);
+  }
+  final missingFields = [
+    for (final s in record['sections'] as List? ?? const [])
+      if (FieldSection.fromJson(Map<String, dynamic>.from(s as Map)) case final section)
+        for (final f in section.active)
+          if (f.required && (data[f.key] == null || data[f.key] == ''))
+            {'section': section.key, 'sectionLabel': section.label, 'key': f.key, 'label': f.label},
+  ];
+  return {
+    ...record,
+    'data': data,
+    'missingPhotos': missingPhotos,
+    'validation': {
+      'ok': missingFields.isEmpty && missingPhotos.isEmpty,
+      'missingFields': missingFields,
+      'missingPhotos': missingPhotos,
+    },
+  };
 }

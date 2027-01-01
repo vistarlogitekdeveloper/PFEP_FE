@@ -99,7 +99,8 @@ class ApiException implements Exception {
   /// Not the API's own JSON: a proxy or a Wi-Fi network answered in its place.
   final bool foreign;
 
-  bool get isOffline => statusCode == null;
+  /// The server was not reached, so work is kept on the device.
+  bool get isOffline => statusCode == null || foreign;
   bool get isConflict => statusCode == 409;
   bool get isIncomplete => statusCode == 422;
 
@@ -206,6 +207,10 @@ class ApiClient {
         throw ApiException(msg,
             statusCode: res.statusCode, details: data is Map ? data['details'] : null, foreign: data is! Map);
       }
+      if ('${res.headers.value(Headers.contentTypeHeader)}'.contains('text/html')) {
+        throw ApiException('A web page answered instead of the PFEP server. Does this Wi-Fi ask for a sign-in?',
+            foreign: true);
+      }
       return res.data;
     } on DioException catch (e) {
       throw _fromDio(e);
@@ -228,7 +233,10 @@ class ApiClient {
     }
     final data = e.response?.data;
     final msg = data is Map && data['error'] != null ? '${data['error']}' : (e.message ?? 'Network error');
-    return ApiException(msg, statusCode: e.response?.statusCode, details: data is Map ? data['details'] : null);
+    return ApiException(msg,
+        statusCode: e.response?.statusCode,
+        details: data is Map ? data['details'] : null,
+        foreign: e.response != null && data is! Map);
   }
 
   String _messageFromBytes(List<int>? bytes) {

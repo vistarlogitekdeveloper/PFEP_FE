@@ -99,6 +99,8 @@ class _SyncScreenState extends ConsumerState<SyncScreen> {
             ),
           ),
         ]),
+        const SizedBox(height: 12),
+        const _OnDevice(),
         const SizedBox(height: 20),
         Panel(
           title: 'Queue',
@@ -129,9 +131,11 @@ class _SyncScreenState extends ConsumerState<SyncScreen> {
                               '${op.sizeBytes > 0 ? '  -  ${(op.sizeBytes / 1024).round()} KB' : ''}',
                               style: TextStyle(color: Brand.txt3, fontSize: 10.8),
                             ),
+                            if (op.error != null)
+                              Text(op.error!, style: TextStyle(color: Brand.bad, fontSize: 11)),
                           ]),
                         ),
-                        Pill('Queued', color: Brand.warn),
+                        op.error == null ? Pill('Queued', color: Brand.warn) : Pill('Not sent', color: Brand.bad),
                       ]),
                     ),
                 ]),
@@ -171,6 +175,31 @@ class _SyncScreenState extends ConsumerState<SyncScreen> {
         'submit' => 'Submission',
         _ => 'Field data',
       };
+}
+
+/// Whether the next yard without signal is prepared for.
+class _OnDevice extends ConsumerWidget {
+  const _OnDevice();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final shift = ref.watch(shiftProvider);
+    if (shift.isLoading && !shift.hasValue) return const SizedBox.shrink();
+    final kept = shift.value;
+    return Row(children: [
+      Icon(kept == null ? Icons.cloud_download_outlined : Icons.check_circle_outline,
+          size: 15, color: kept == null ? Brand.warn : Brand.ok),
+      const SizedBox(width: 8),
+      Expanded(
+        child: Text(
+          kept == null
+              ? 'Your records are not on this device yet. Open this page once while there is a connection.'
+              : 'For work without signal: ${kept.records} of your records are on this device, as of ${fmtAgo(kept.at)}.',
+          style: TextStyle(color: Brand.txt2, fontSize: 12, height: 1.5),
+        ),
+      ),
+    ]);
+  }
 }
 
 class _Bullet extends StatelessWidget {
