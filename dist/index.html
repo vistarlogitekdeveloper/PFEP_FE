@@ -19,6 +19,11 @@
   <title>Vistar PFEP</title>
   <link rel="manifest" href="manifest.json">
 
+  <!-- The drawing engine comes from here; saves the greeting later. -->
+  <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+  <!-- On its way while the script below asks whether the engine can come from there. -->
+  <link rel="preload" href="main.dart.js" as="script">
+
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 
   <!-- The start screen: all of it is in this page, so it shows with the first kilobytes. -->
@@ -233,17 +238,69 @@ addEventListener("message", eventListener);
 }
 _flutter.buildConfig = {"engineRevision":"371f77202a73e8dff57a8b3bff75bca55c090aee","wasmHashes":{"wimp.wasm":"f2850c8522fd07ea4406f698f85488aa6b0541cbf9a25e853a241e78ab8c8d1e","webparagraph/canvaskit.wasm":"01f0337c620a2afe20b92578ab5ec8db8e5bb6eccdef751d30bac9d1d683988e","skwasm.wasm":"8cc8a3a92f5b3b82d3981b068f883cb76fc97b2fe50c0eb12b43515200460841","chromium/canvaskit.wasm":"e269e717aad848981ed07db8573b4f7923ccd557d2e696f2944f541f4ff3df9f","canvaskit.wasm":"f3c2ff164f324217ebe1d84900110e425c0195fc63f34e8b58de842a047e0c1c","skwasm_heavy.wasm":"0827476759917a5c67cb54fdb7c625bba341fccfe7508258dfdce78f18ea905e"},"builds":[{"compileTarget":"dart2js","renderer":"canvaskit","mainJsPath":"main.dart.js"},{}]};
 
-    _flutter.loader.load({
-      serviceWorkerSettings: { serviceWorkerVersion: "849989626" /* Flutter's service worker is deprecated and will be removed in a future Flutter release. */ },
-      onEntrypointLoaded: async (app) => {
-        try {
-          await (await app.initializeEngine()).runApp();
-        } catch (error) {
-          window.startFailed();
-          throw error;
+    // The drawing engine comes from Google: that copy is packed better than ours
+    // (1.6 instead of 2.1 MB) and stays in the browser for a year. Some plants let
+    // nothing of Google through. Then the copy that comes with the app is used, and
+    // Google is not asked again for a week.
+    const googleAddress = `https://www.gstatic.com/flutter-canvaskit/${_flutter.buildConfig.engineRevision}/`;
+    const ownAddress = new URL('canvaskit/', document.baseURI).href;
+    const ownEngineUntil = 'pfep.ownEngineUntil';
+    const useOwnEngine = () => {
+      try { localStorage.setItem(ownEngineUntil, String(Date.now() + 7 * 24 * 3600 * 1000)); } catch (_) {}
+      return ownAddress;
+    };
+    const plainFetch = window.fetch.bind(window);
+    const engineAddress = async () => {
+      try {
+        if (Number(localStorage.getItem(ownEngineUntil)) > Date.now()) return ownAddress;
+      } catch (_) {}
+      try {
+        // The engine's script itself, so asking costs nothing: it is needed next, and
+        // from the second visit on it comes out of the browser's own store.
+        const reply = await plainFetch(`${googleAddress}chromium/canvaskit.js`, { signal: AbortSignal.timeout(2500) });
+        if (reply.ok) {
+          await reply.arrayBuffer();
+          return googleAddress;
         }
-      },
-    });
+      } catch (_) {}
+      return useOwnEngine();
+    };
+    // Its large file, if Google answered first and then did not send it: the same
+    // file is in this app. Flutter itself would wait for ever and say nothing.
+    const fromGoogleOrHere = async (address, options) => {
+      try {
+        const reply = await plainFetch(address, options);
+        if (reply.ok) return reply;
+      } catch (_) {}
+      return plainFetch(address.replace(googleAddress, useOwnEngine()), options);
+    };
+    window.fetch = (what, options) =>
+      typeof what === 'string' && what.startsWith(googleAddress) ? fromGoogleOrHere(what, options) : plainFetch(what, options);
+
+    // Flutter also keeps quiet about an engine that breaks off half way. Before the
+    // first picture of the app, that is the end of the start.
+    const engineFailed = () => {
+      useOwnEngine();
+      window.startFailed();
+    };
+    window.addEventListener('unhandledrejection', engineFailed);
+    window.addEventListener('flutter-first-frame', () => window.removeEventListener('unhandledrejection', engineFailed));
+
+    (async () => {
+      const config = { canvasKitBaseUrl: await engineAddress() };
+      _flutter.loader.load({
+        config,
+        serviceWorkerSettings: { serviceWorkerVersion: "849989626" /* Flutter's service worker is deprecated and will be removed in a future Flutter release. */ },
+        onEntrypointLoaded: async (app) => {
+          try {
+            await (await app.initializeEngine(config)).runApp();
+          } catch (error) {
+            engineFailed();
+            throw error;
+          }
+        },
+      });
+    })();
   </script>
 </body>
 </html>
