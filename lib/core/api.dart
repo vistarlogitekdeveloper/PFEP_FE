@@ -5,6 +5,21 @@ import 'package:flutter/foundation.dart';
 
 import 'telemetry.dart';
 
+/// A release build has to be told its server. Without
+/// `--dart-define=PFEP_API=...` it does not compile; before, it quietly
+/// used UAT. Debug runs and tests keep the default below.
+class ReleaseNeedsAddress {
+  const ReleaseNeedsAddress()
+    : assert(
+        !const bool.fromEnvironment('dart.vm.product') ||
+            const String.fromEnvironment('PFEP_API') != '',
+        'No server address. Add '
+        '--dart-define=PFEP_API=https://<host>/api/v1/pfep',
+      );
+}
+
+const releaseNeedsAddress = ReleaseNeedsAddress();
+
 /// The **full API root**, including whatever path the backend is mounted under.
 ///
 /// This is the whole value, not a host: the backend has been mounted under a
@@ -17,7 +32,8 @@ import 'telemetry.dart';
 ///   flutter build web --release \
 ///     --dart-define=PFEP_API=https://uat-api.vistarlogitek.com/api/v1/pfep
 ///
-/// A mobile build falls back to the deployed backend; see [defaultApiRoot].
+/// A release build without it does not compile; a debug run falls back to
+/// [defaultApiRoot].
 String resolveApiRoot() {
   const fromEnv = String.fromEnvironment('PFEP_API');
   if (fromEnv.isNotEmpty) return normalizeApiRoot(fromEnv);
